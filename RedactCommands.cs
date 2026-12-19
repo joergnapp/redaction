@@ -12,6 +12,11 @@ namespace Word2007RedactionTool
 {
     public partial class RedactRibbon
     {
+        /// <summary>
+        /// How tracked changes are resolved in the copy that is currently being redacted.
+        /// </summary>
+        private RevisionHandling m_RevisionHandling = RevisionHandling.None;
+
         #region Ribbon Commands
 
         /// <summary>
@@ -114,9 +119,22 @@ namespace Word2007RedactionTool
         {
             object Story = Word.WdUnits.wdStory;
             Word.WdViewType OriginalView = Application.ActiveWindow.View.Type;
-            Application.ScreenUpdating = false;
-
             Word.Document SourceFile = Application.ActiveDocument;
+
+            //existing tracked changes must not survive in the redacted copy - ask how to resolve them
+            m_RevisionHandling = RevisionHandling.None;
+            if (RedactCommon.CountRevisions(SourceFile) > 0)
+            {
+                DialogResult Answer = GenericMessageBox.Show(Resources.RevisionsPrompt, Resources.AppName, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button3, (MessageBoxOptions)0);
+                if (Answer == DialogResult.Yes)
+                    m_RevisionHandling = RevisionHandling.AcceptAll;
+                else if (Answer == DialogResult.No)
+                    m_RevisionHandling = RevisionHandling.RejectAll;
+                else
+                    return;
+            }
+
+            Application.ScreenUpdating = false;
 
             //cache the document's saved and update styles from template states
             bool Saved = SourceFile.Saved;
@@ -233,11 +251,17 @@ namespace Word2007RedactionTool
         {
             try
             {
+                //remove tracked changes, comments and live fields before redacting
+                RedactCommon.SanitizeClone(Document, m_RevisionHandling);
+
                 //redact each story
                 foreach (Word.Range StoryRange in Document.StoryRanges)
                 {
                     RedactStoryRange(StoryRange, Worker);
                 }
+
+                //remove metadata (properties, personal information, variables, custom XML)
+                RedactCommon.RemoveMetadata(Document);
             }
             catch (Exception) //moving to catch a generic exception in order to ensure the redaction thread never dies and leaves the progress meter "stuck"
             {
@@ -287,7 +311,7 @@ namespace Word2007RedactionTool
                 Debug.Assert(StoryRange.Paragraphs.Count < 2, "redacting more than one paragraph - Selection.Move will behave incorrectly in tables");
 
                 //break up the range by formatting, so we can maintain layout through the redaction
-                List<RangeDataEx> RangeMarkers = RedactCommon.GetAllMarkedRanges(StoryRange, ShadingColor, false);
+                List<RangeDataEx> RangeMarkers = RedactCommon.GetAllMarkedRanges(StoryRange, ShadingColor, false, true);
                 for (int i = RangeMarkers.Count - 1; i >= 0; i--)
                 {
                     StoryRange.Start = RangeMarkers[i].Start;
@@ -373,9 +397,17 @@ namespace Word2007RedactionTool
                 ParagraphRange.Font.Color = Word.WdColor.wdColorBlack;
 
                 //get rid of links and bookmarks
+                //collect first, then delete: deleting while enumerating a Word collection can skip items
+                List<Word.Hyperlink> Hyperlinks = new List<Word.Hyperlink>();
                 foreach (Word.Hyperlink Hyperlink in ParagraphRange.Hyperlinks)
+                    Hyperlinks.Add(Hyperlink);
+                foreach (Word.Hyperlink Hyperlink in Hyperlinks)
                     Hyperlink.Delete();
+
+                List<Word.Bookmark> Bookmarks = new List<Word.Bookmark>();
                 foreach (Word.Bookmark Bookmark in ParagraphRange.Bookmarks)
+                    Bookmarks.Add(Bookmark);
+                foreach (Word.Bookmark Bookmark in Bookmarks)
                     Bookmark.Delete();
 
                 //BUG 110: suppress proofing errors
@@ -419,11 +451,18 @@ namespace Word2007RedactionTool
             InlineShape.Range.Select();
             Application.Selection.Delete(ref Missing, ref Missing);
 
-            Word.InlineShape RedactedImage = Application.Selection.InlineShapes.AddPicture(ImagePath, ref Missing, ref Missing, ref Missing);
-            RedactedImage.AlternativeText = string.Empty;
-            RedactedImage.Height = Height;
-            RedactedImage.Width = Width;
-        }       
+            try
+            {
+                Word.InlineShape RedactedImage = Application.Selection.InlineShapes.AddPicture(ImagePath, ref Missing, ref Missing, ref Missing);
+                RedactedImage.AlternativeText = string.Empty;
+                RedactedImage.Height = Height;
+                RedactedImage.Width = Width;
+            }
+            finally
+            {
+                RedactCommon.DeleteFileQuietly(ImagePath);
+            }
+        }
 
         /// <summary>
         /// Redact a shapes by replacing it with a 1px image.
@@ -443,9 +482,16 @@ namespace Word2007RedactionTool
             ((Word.Range)AnchorRange).Select();
             ShapeToRedact.Delete();
 
-            Word.Shape RedactedImage = Document.Shapes.AddPicture(ImagePath, ref Missing, ref Missing, ref Left, ref Top, ref Width, ref Height, ref AnchorRange);
-            RedactedImage.AlternativeText = string.Empty;
-            RedactedImage.WrapFormat.Type = (Word.WdWrapType)WrapType;
+            try
+            {
+                Word.Shape RedactedImage = Document.Shapes.AddPicture(ImagePath, ref Missing, ref Missing, ref Left, ref Top, ref Width, ref Height, ref AnchorRange);
+                RedactedImage.AlternativeText = string.Empty;
+                RedactedImage.WrapFormat.Type = (Word.WdWrapType)WrapType;
+            }
+            finally
+            {
+                RedactCommon.DeleteFileQuietly(ImagePath);
+            }
         }
     }       
 }

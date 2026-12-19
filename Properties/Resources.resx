@@ -172,6 +172,15 @@
   <data name="RedactionFailed" xml:space="preserve">
     <value>An error was encountered while redacting this document.</value>
   </data>
+  <data name="RevisionsPrompt" xml:space="preserve">
+    <value>This document contains tracked changes. They must be resolved in the redacted copy, otherwise deleted or inserted text could remain in the file unredacted.
+
+Yes: accept all changes in the redacted copy.
+No: reject all changes in the redacted copy.
+Cancel: do not redact.
+
+The original document is not changed.</value>
+  </data>
   <data name="RedactMenuItemDescription" xml:space="preserve">
     <value>Redact all marked regions within the current document.</value>
   </data>

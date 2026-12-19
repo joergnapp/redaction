@@ -169,6 +169,15 @@
   <data name="RedactionFailed" xml:space="preserve">
     <value>Während des Schwärzens ist ein Fehler aufgetreten</value>
   </data>
+  <data name="RevisionsPrompt" xml:space="preserve">
+    <value>Dieses Dokument enthält nachverfolgte Änderungen. Sie müssen in der geschwärzten Kopie aufgelöst werden, sonst könnte gelöschter oder eingefügter Text ungeschwärzt in der Datei bleiben.
+
+Ja: alle Änderungen in der geschwärzten Kopie annehmen.
+Nein: alle Änderungen in der geschwärzten Kopie ablehnen.
+Abbrechen: nicht schwärzen.
+
+Das Originaldokument wird nicht verändert.</value>
+  </data>
   <data name="RedactMenuItemDescription" xml:space="preserve">
     <value>Alle markierten Bereiche des aktuellen Dokuments schwärzen</value>
   </data>

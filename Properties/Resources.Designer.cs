@@ -308,6 +308,15 @@ namespace Word2007RedactionTool.Properties {
         }
         
         /// <summary>
+        ///   Sucht eine lokalisierte Zeichenfolge, die This document contains tracked changes. [...] ähnelt.
+        /// </summary>
+        internal static string RevisionsPrompt {
+            get {
+                return ResourceManager.GetString("RevisionsPrompt", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Sucht eine lokalisierte Zeichenfolge, die Redact all marked regions within the current document. ähnelt.
         /// </summary>
         internal static string RedactMenuItemDescription {

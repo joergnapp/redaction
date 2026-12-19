@@ -7,15 +7,33 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 using Word = Microsoft.Office.Interop.Word;
+using Office = Microsoft.Office.Core;
 
 namespace Word2007RedactionTool
 {
+    /// <summary>
+    /// Specifies how existing tracked changes are resolved in the redacted copy.
+    /// </summary>
+    internal enum RevisionHandling
+    {
+        None,
+        AcceptAll,
+        RejectAll
+    }
+
     class RedactCommon
     {
         private RedactCommon()
         { }
+
+        /// <summary>
+        /// Fixed replacement for each redacted text segment. A constant length means the
+        /// replacement reveals neither the length nor the word structure of the original text.
+        /// </summary>
+        internal const string FillerText = "''''''''''";
 
         /// <summary>
         /// Gets a list of all marked ranges in the specified range. The current selection is updated to the end of the range to scan.
@@ -25,6 +43,20 @@ namespace Word2007RedactionTool
         /// <param name="mergeAdjacent">True to merge adjacent ranges with identical formatting, False otherwise.</param>
         /// <returns>A List of RangeDataEx objects containing each marked subrange.</returns>
         internal static List<RangeDataEx> GetAllMarkedRanges(Word.Range rangeToScan, Word.WdColor ShadingColor, bool mergeAdjacent)
+        {
+            return GetAllMarkedRanges(rangeToScan, ShadingColor, mergeAdjacent, false);
+        }
+
+        /// <summary>
+        /// Gets a list of all marked ranges in the specified range. The current selection is updated to the end of the range to scan.
+        /// </summary>
+        /// <param name="rangeToScan">The Range to scan.</param>
+        /// <param name="ShadingColor">The color for redaction marks in the document.</param>
+        /// <param name="mergeAdjacent">True to merge adjacent ranges with identical formatting, False otherwise.</param>
+        /// <param name="failOnScanError">True to throw if the scan cannot cover the whole range (required when redacting), False to stop silently.</param>
+        /// <returns>A List of RangeDataEx objects containing each marked subrange.</returns>
+        /// <exception cref="InvalidOperationException">If failOnScanError is set and the scan left the range early.</exception>
+        internal static List<RangeDataEx> GetAllMarkedRanges(Word.Range rangeToScan, Word.WdColor ShadingColor, bool mergeAdjacent, bool failOnScanError)
         {
             object Missing = Type.Missing;
             object CollapseStart = Word.WdCollapseDirection.wdCollapseStart;
@@ -60,6 +92,10 @@ namespace Word2007RedactionTool
                 // break out and don't save the current range
                 if (CurrentSelection.Start < OriginalPosition)
                 {
+                    //when redacting, a partial scan could leave marked text unredacted without any warning - fail instead
+                    if (failOnScanError)
+                        throw new InvalidOperationException("Scanning for redaction marks left the range early; the range could not be fully checked.");
+
                     CurrentSelection.End = rangeToScan.End;
                     break;
                 }
@@ -169,11 +205,20 @@ namespace Word2007RedactionTool
             object TempFile = Path.GetTempFileName();
 
             //copy this document into a temp file and open it
-            using (StreamWriter sw = new StreamWriter((string)TempFile))
+            Word.Document FileToRedact;
+            try
             {
-                sw.Write(InputDocument.WordOpenXML);
+                using (StreamWriter sw = new StreamWriter((string)TempFile))
+                {
+                    sw.Write(InputDocument.WordOpenXML);
+                }
+                FileToRedact = InputDocument.Application.Documents.Add(ref TempFile, ref Missing, ref Missing, ref Missing);
             }
-            Word.Document FileToRedact = InputDocument.Application.Documents.Add(ref TempFile, ref Missing, ref Missing, ref Missing);
+            finally
+            {
+                //the temp file holds the complete, unredacted document - never leave it behind
+                DeleteFileQuietly((string)TempFile);
+            }
 
             //clear the dummy template reference and move focus
             FileToRedact.set_AttachedTemplate(ref NormalTemplate);
@@ -182,10 +227,159 @@ namespace Word2007RedactionTool
             //if track changes was on, turn it off
             FileToRedact.TrackRevisions = false;
 
-            //bug 5862: lock all fields in the document body, since we shouldn't have them in the redacted copy
-            FileToRedact.Fields.Unlink();
+            //show hidden text, so that marked hidden text is found by the scan and is visible in the result
+            FileToRedact.ActiveWindow.View.ShowHiddenText = true;
 
             return FileToRedact;
+        }
+
+        /// <summary>
+        /// Removes content from the cloned document that must not survive redaction: tracked changes,
+        /// comments and live fields. Must run before the marked text is redacted.
+        /// </summary>
+        /// <param name="Document">The cloned document.</param>
+        /// <param name="Revisions">How existing tracked changes are resolved.</param>
+        /// <exception cref="InvalidOperationException">If tracked changes or comments remain afterwards.</exception>
+        internal static void SanitizeClone(Word.Document Document, RevisionHandling Revisions)
+        {
+            Document.TrackRevisions = false;
+
+            //resolve existing tracked changes in every story (deleted text would otherwise remain in the file)
+            if (Revisions == RevisionHandling.AcceptAll)
+            {
+                Document.Revisions.AcceptAll();
+                ForEachStoryRange(Document, delegate(Word.Range Story) { if (Story.Revisions.Count > 0) Story.Revisions.AcceptAll(); });
+            }
+            else if (Revisions == RevisionHandling.RejectAll)
+            {
+                Document.Revisions.RejectAll();
+                ForEachStoryRange(Document, delegate(Word.Range Story) { if (Story.Revisions.Count > 0) Story.Revisions.RejectAll(); });
+            }
+
+            if (CountRevisions(Document) > 0)
+                throw new InvalidOperationException("Tracked changes remain in the document to redact.");
+
+            //comments are not redacted, so remove them entirely
+            if (Document.Comments.Count > 0)
+                Document.DeleteAllComments();
+            if (Document.Comments.Count > 0)
+                throw new InvalidOperationException("Comments remain in the document to redact.");
+
+            //bug 5862: lock all fields in the document body, since we shouldn't have them in the redacted copy
+            Document.Fields.Unlink();
+
+            //also lock fields in every other story (headers, footers, notes, text boxes). Only page numbering
+            //fields are kept live, since they reveal nothing and would show wrong numbers if unlinked.
+            ForEachStoryRange(Document, delegate(Word.Range Story)
+            {
+                for (int i = Story.Fields.Count; i >= 1; i--)
+                {
+                    Word.Field Field = Story.Fields[i];
+                    if (!IsPageNumberingField(Field.Type))
+                        Field.Unlink();
+                }
+            });
+        }
+
+        /// <summary>
+        /// Removes document metadata from the redacted document: properties, personal information,
+        /// document variables and custom XML parts. Runs after the marked text has been redacted.
+        /// </summary>
+        /// <param name="Document">The redacted document.</param>
+        internal static void RemoveMetadata(Word.Document Document)
+        {
+            Document.RemoveDocumentInformation(Word.WdRemoveDocInfoType.wdRDIAll);
+
+            List<Word.Variable> Variables = new List<Word.Variable>();
+            foreach (Word.Variable Variable in Document.Variables)
+                Variables.Add(Variable);
+            foreach (Word.Variable Variable in Variables)
+                Variable.Delete();
+
+            List<Office.CustomXMLPart> Parts = new List<Office.CustomXMLPart>();
+            foreach (Office.CustomXMLPart Part in Document.CustomXMLParts)
+            {
+                if (!Part.BuiltIn)
+                    Parts.Add(Part);
+            }
+            foreach (Office.CustomXMLPart Part in Parts)
+                Part.Delete();
+        }
+
+        /// <summary>
+        /// Counts the tracked changes in all stories of a document.
+        /// </summary>
+        /// <param name="Document">The document to check.</param>
+        /// <returns>The number of tracked changes.</returns>
+        internal static int CountRevisions(Word.Document Document)
+        {
+            int Count = Document.Revisions.Count;
+            ForEachStoryRange(Document, delegate(Word.Range Story) { Count += Story.Revisions.Count; });
+            return Count;
+        }
+
+        /// <summary>
+        /// Calls an action for every story range of a document: all stories, every linked instance of each
+        /// story (e.g. the headers of all sections), and text boxes in headers and footers.
+        /// </summary>
+        /// <param name="Document">The document.</param>
+        /// <param name="Callback">The action to call for each range.</param>
+        internal static void ForEachStoryRange(Word.Document Document, Action<Word.Range> Callback)
+        {
+            foreach (Word.Range StoryRange in Document.StoryRanges)
+            {
+                Word.Range Current = StoryRange;
+                while (Current != null)
+                {
+                    //text boxes in headers/footers aren't in the text box story
+                    if ((int)Current.StoryType > 5 && Current.ShapeRange.Count > 0)
+                    {
+                        foreach (Word.Shape Shape in Current.ShapeRange)
+                        {
+                            Word.Range ShapeRange = RangeFromShape(Shape);
+                            if (ShapeRange != null)
+                                Callback(ShapeRange);
+                        }
+                    }
+
+                    Callback(Current);
+                    Current = Current.NextStoryRange;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Determines whether a field only shows page or section numbering.
+        /// </summary>
+        private static bool IsPageNumberingField(Word.WdFieldType FieldType)
+        {
+            switch (FieldType)
+            {
+                case Word.WdFieldType.wdFieldPage:
+                case Word.WdFieldType.wdFieldNumPages:
+                case Word.WdFieldType.wdFieldSectionPages:
+                case Word.WdFieldType.wdFieldSection:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// Deletes a file, ignoring errors (e.g. if the file is still locked).
+        /// </summary>
+        /// <param name="FilePath">The path of the file to delete.</param>
+        internal static void DeleteFileQuietly(string FilePath)
+        {
+            try
+            {
+                if (File.Exists(FilePath))
+                    File.Delete(FilePath);
+            }
+            catch (IOException)
+            { }
+            catch (UnauthorizedAccessException)
+            { }
         }
 
         /// <summary>
@@ -295,57 +489,35 @@ namespace Word2007RedactionTool
         }
 
         /// <summary>
-        /// Builds a string of filler characters of the same size as the input text.
+        /// Builds the filler text for a redacted range: every run of text between line or page breaks
+        /// is replaced by FillerText. Word count, word lengths and the width of the original text are
+        /// not preserved, since they can be used to reconstruct short redacted values (e.g. names).
         /// </summary>
         /// <param name="range">The Range for which to build filler text.</param>
-        /// <param name="rangeData">The RangeDataEx containing properties about the range.</param>
+        /// <param name="rangeData">The RangeDataEx containing properties about the range (no longer used).</param>
         /// <returns>The filler text.</returns>
         internal static string BuildFillerText(Word.Range range, RangeDataEx rangeData)
         {
-            string Result = string.Empty;
-            Label Label = new Label();
-
-            //get the correct string
-            if (rangeData.Bold && rangeData.Italic)
-                Label.Font = new System.Drawing.Font(rangeData.Font, rangeData.FontSize, FontStyle.Italic | FontStyle.Bold);
-            else if (rangeData.Bold)
-                Label.Font = new System.Drawing.Font(rangeData.Font, rangeData.FontSize, FontStyle.Bold);
-            else if (rangeData.Italic)
-                Label.Font = new System.Drawing.Font(rangeData.Font, rangeData.FontSize, FontStyle.Italic);
-            else
-                Label.Font = new System.Drawing.Font(rangeData.Font, rangeData.FontSize, FontStyle.Regular);
-
-            Label.AutoSize = true;
-
-            char[] delim = { ' ', '\v', '\f' }; // \v is a soft break, \f is a page break
             string text = range.Text;
             if (text == null)
                 return null;
 
-            string[] lines = text.Split(delim);
-
-            int c = 0;
-            Random rnd = new Random();
-            foreach (string line in lines)
+            StringBuilder Result = new StringBuilder();
+            bool InSegment = false;
+            foreach (char Character in text)
             {
-                if (!string.IsNullOrEmpty(line))
+                if (Character == '\v' || Character == '\f') // \v is a soft break, \f is a page break - keep them for layout
                 {
-                    Label.Text = line;                    
-                    float obfuscationFactor = (float)rnd.Next(90, 110) / 100; // make each word +/- 10% to make it harder to determine the original value
-                    float originalWidth = Label.PreferredWidth * obfuscationFactor;
-                    for (Label.Text = string.Empty; Label.PreferredWidth < originalWidth; Label.Text += "'") 
-                        ;
-                    Result += Label.Text;
-                    c += line.Length;
+                    Result.Append(Character);
+                    InSegment = false;
                 }
-
-                if (c < text.Length)
+                else if (!InSegment)
                 {
-                    Result += text[c];
-                    c++;
+                    Result.Append(FillerText);
+                    InSegment = true;
                 }
             }
-            return Result;
+            return Result.ToString();
         }
 
         /// <summary>

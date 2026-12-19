@@ -87,7 +87,8 @@ namespace Word2007RedactionTool
             if (Result.Succeeded)
             {
                 //post redaction tasks
-                Document.Fields.Update(); //make sure any reference fields have the redacted results
+                //fields are unlinked before redaction (only page numbering stays live), so there is nothing to update here.
+                //updating fields here could pull unredacted values back into the document.
                 Document.Application.ActiveWindow.View.Type = Microsoft.Office.Interop.Word.WdViewType.wdPrintView;
                 Document.Saved = true;
 
